@@ -85,9 +85,9 @@ same files. All flags, the file formats and the tools are in [docs/reference.md]
 
 ## What is not done
 
-- We have only run it on Godot 4.7.2, and only on a software renderer (Mesa lavapipe under WSL2). A run on a real
-  graphics card is queued. Until then we don't know what it costs per frame, and we can't promise how it behaves on
-  your driver.
+- We have only run it on Godot 4.7.2, on two setups: one NVIDIA card on Windows and a software renderer (Mesa
+  lavapipe) on Linux. On the NVIDIA card live mode cost 1.5 ms of CPU per frame for six objects (the reference has
+  the numbers). It has never run on AMD, Intel, macOS or a phone, so we can't promise how it behaves on your driver.
 - It needs the Forward+ or Mobile renderer. With the Compatibility renderer or `--headless` you get no ID images
   and no "inside" checks: only each object's position, state and clip, and the floor and pop checks.
 - It only sees MeshInstance3D nodes you registered. MultiMesh, particles, CSG, GridMap and sprites are invisible to

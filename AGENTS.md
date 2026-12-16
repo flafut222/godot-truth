@@ -14,8 +14,8 @@ What that means in practice:
 - No person has reviewed the code line by line.
 - There is no unit test suite. It is checked by running the demo and the tools and comparing the output, as
   described below. The numbers we got are in `addons/truth/docs/reference.md`, with the hardware they came from.
-- So far it has run on one machine, on Godot 4.7.2, on a software renderer (Mesa lavapipe under WSL2). Nothing
-  here is proven on a real GPU yet.
+- So far it has run on Godot 4.7.2 only, on one NVIDIA card (Windows) and on a software renderer (Mesa lavapipe,
+  Linux). No other card, driver or OS has run it.
 - It has been used on a handful of models: the demo critter and three game characters. Expect bugs outside that.
 
 If you are an agent sending an issue or a pull request, say that you are one.
@@ -159,9 +159,10 @@ Open the editor once on the project and look at the output panel. The plugin mus
 
 ## Known weak spots
 
-- Never run on a real GPU, on Windows, macOS or a Linux desktop driver.
+- Run on one NVIDIA card on Windows and on Mesa lavapipe. Never on AMD, Intel, macOS, Android or a Linux desktop
+  driver.
 - Never run on a Godot version other than 4.7.2. Godot 4.5 is the oldest that can work (it needs stencil in
   spatial shaders), but that is from reading the documentation, not from a run.
-- Per-frame cost is unknown outside a software renderer.
+- Per-frame cost is measured on one card only (reference.md, "What we measured").
 - Fixed slot counts: 64 (entity, part) pairs, 33 of them with occlusion numbers, 8 entities with materials.
 - Physics interpolation is not handled.

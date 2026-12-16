@@ -62,6 +62,8 @@ func _ready() -> void:
 	var light := DirectionalLight3D.new()
 	light.rotation_degrees = Vector3(-40, -35, 0)
 	add_child(light)
+	for m in model.find_children("*_hard", "MeshInstance3D", true, false):
+		(m as MeshInstance3D).visible = false   # a proxy mesh for the geometry rules only: never drawn, so it gets no pixels
 	var aps := model.find_children("*", "AnimationPlayer", true, false)
 	var ap: AnimationPlayer = aps[0] if aps.size() > 0 else null
 	if ap != null:

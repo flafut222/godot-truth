@@ -84,7 +84,7 @@ static func labels(meshes: Array) -> Dictionary:
 	return out
 
 
-func build(root: Node, spec: Dictionary) -> void:
+func build(root: Node, spec: Dictionary, skip: Array = []) -> void:
 	asset = spec.get("asset", String(root.name))
 	rules = spec.get("rules", [])
 	var mesh_part := {}      # label -> part id
@@ -138,8 +138,8 @@ func build(root: Node, spec: Dictionary) -> void:
 	if root is MeshInstance3D and (root as MeshInstance3D).mesh != null:
 		meshes.append(root)
 	for m in root.find_children("*", "MeshInstance3D", true, false):
-		if (m as MeshInstance3D).mesh != null:
-			meshes.append(m)
+		if (m as MeshInstance3D).mesh != null and not skip.any(func(n: Node) -> bool: return n == m or n.is_ancestor_of(m)):
+			meshes.append(m)   # skip: entities registered inside this one (a bow in the hand) keep their own meshes
 	var label_of := labels(meshes)
 
 	# Soup in creation order first; _sort_soup then makes each part one contiguous range.

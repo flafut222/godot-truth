@@ -58,7 +58,11 @@ def main():
             for f in frames:
                 ent = next((x for x in f["entities"] if x["id"] == e["id"]), None)
                 def has(k, w):
+                    if k == "tag":   # frame-level: bot.gd tags set-up frames "setup" (spawn, call steps)
+                        return f.get("tag", "") in (w if isinstance(w, list) else [w])
                     return ent is not None and ent.get(k, (ent.get("state") or {}).get(k)) in (w if isinstance(w, list) else [w])
+                if f.get("tag") == "setup" and not r.get("judge_setup"):   # bot set-up teleports (spawn, call steps): not gameplay
+                    continue
                 if not all(has(k, w) for k, w in r.get("when", {}).items()) or any(has(k, w) for k, w in r.get("when_not", {}).items()):
                     continue
                 geo = f.get("geo", {}).get(e["name"])

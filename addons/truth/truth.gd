@@ -10,9 +10,9 @@ extends Node
 ##   - state: node.qa_state() if it exists, plus transform; CharacterBody3D adds velocity and on_floor
 ##   - per part: px (visible), box, solo_px/solo_box (as if nothing hid it), vis = px / solo_px, occ {entity.part: px}
 ##   - per material (entities with a mask): px, box
-##   - geo: clipping measured on the skinned, part-labelled geometry itself (truth_geo.gd): cm inside / below floor;
-##     and on the CPU (truth_skin.gd) how far a part stepped or popped since the last frame, plus the floor check
-##     for runs without a RenderingDevice. geo.<entity>.worst names the worst part of each.
+##   - geo: clipping measured on the skinned, part-labelled geometry itself (truth_geo.gd): cm inside / below floor,
+##     and how far a part stepped or popped since the last frame. A run without a RenderingDevice gets the floor,
+##     step and pop from the CPU (truth_skin.gd). geo.<entity>.worst names the worst part of each.
 ##   - anim: {clip, t, len, phase} of the entity's AnimationTree state machine or playing AnimationPlayer
 ## How: twin instances of every tracked mesh live in a private scenario (the game world is never touched), sharing the
 ## source skeleton; an ID viewport and a coverage viewport (one additive bit per part, stencil keeps it idempotent)
@@ -28,7 +28,6 @@ extends Node
 ## --truth-live=1: real-time mode. Readbacks are asynchronous (a record is written 2-3 frames after its frame, same
 ## content; the last few frames before exit are dropped) and ID pngs default to off. Capture mode (the default) reads
 ## back in the same frame: use it under Movie Maker (--write-movie + --fixed-fps), where frame time does not matter.
-## --truth-motion=0|1: step_cm and pop_cm (default 1, 0 in live mode: they cost CPU time, see truth_skin.gd)
 ## --truth-rules=<json>: scene rules {entity name: [rules]}, added to those of the entity's parts.json (add_rules()).
 ## --truth-lod0=1: the game draws every mesh at full detail. The ID image is always the full mesh, so without this a
 ## far-away model, drawn by the game at a lower LOD, differs from its labels by a few silhouette pixels (under 1%).
@@ -150,15 +149,23 @@ var _t0 := 0
 var _frames_begun := 0
 var _t_pre_end := 0
 var _geo: TruthGeo
-var _skin: TruthSkin               # CPU checks: motion, and the floor when there is no RenderingDevice
+var _skin: TruthSkin               # floor and motion on the CPU, when there is no RenderingDevice
 var _headless_due := false
-var _tm := {"sync": 0, "post": 0, "async": 0, "write": 0}   # main-thread usec totals per stage
+var _tm := {"sync": 0, "post": 0, "async": 0, "write": 0, "geo": 0, "png": 0}   # main-thread usec totals per stage
 var _gpu_ms := 0.0                 # summed GPU render time of the two truth viewports (Godot's own measure)
 var _queue: Array = []             # records waiting for their readbacks, in frame order
 var _png_tasks: Array = []
+var _wall0 := 0
+var _wall1 := 0
 var _meta_entities: Array = []     # every entity seen in this run, for meta.json
 var _last_id := 0
 var _scene_rules := {}             # entity name -> [rules] from --truth-rules / add_rules()
+var _wr_thread: Thread             # live mode: the records become json and reach the disk off the main thread
+var _wr_mutex := Mutex.new()
+var _wr_sem := Semaphore.new()
+var _wr_recs: Array = []
+var _wr_quit := false
+var _stopping := false
 
 
 func _ready() -> void:
@@ -174,7 +181,6 @@ func _ready() -> void:
 		elif a.begins_with("--truth-rgb="): opts["rgb"] = int(a.trim_prefix("--truth-rgb="))
 		elif a.begins_with("--truth-live="): opts["live"] = int(a.trim_prefix("--truth-live=")) != 0
 		elif a.begins_with("--truth-lod0="): opts["lod0"] = int(a.trim_prefix("--truth-lod0=")) != 0
-		elif a.begins_with("--truth-motion="): opts["motion"] = int(a.trim_prefix("--truth-motion=")) != 0
 		elif a.begins_with("--truth-rules="): opts["rules"] = a.trim_prefix("--truth-rules=")
 		elif a.begins_with("--truth-res="):
 			var wh := a.trim_prefix("--truth-res=").split("x")
@@ -184,7 +190,14 @@ func _ready() -> void:
 
 
 ## A tracked object: every MeshInstance3D under `node` is labelled with this entity and its parts.json part ids.
+## An entity registered inside another one (a held bow, a rider's saddle bag) is carved out of the outer one: its
+## meshes carry its own id and take no part in the outer entity's rules. Register it before the outer one's first
+## captured frame; later, the outer entity has already claimed those meshes and the call is refused.
 func register(node: Node3D, entity_name: String, parts_json: String = "") -> void:
+	for e in _entities:
+		if (e["node"] as Node).is_ancestor_of(node):
+			push_error("TRUTH %s: registered after %s, which contains it, was captured; it stays part of %s" % [entity_name, e["name"], e["name"]])
+			return
 	_pending.append({"node": node, "name": entity_name, "parts_json": parts_json})
 
 
@@ -222,23 +235,61 @@ func start(opts: Dictionary) -> void:
 	assert(_jsonl != null, "Truth cannot write " + out_dir)
 	_rd = RenderingServer.get_rendering_device()
 	active = true
-	if geo_every > 0 and (_rd == null or opts.get("motion", not live)):
-		_skin = TruthSkin.new()
+	if live:
+		_wr_thread = Thread.new()
+		_wr_thread.start(_writer)
+	if geo_every > 0 and _rd == null:
+		var nat := _native()
+		if nat != null:
+			_geo = TruthGeo.new(null, nat)
+		else:
+			_skin = TruthSkin.new()
 	if _rd != null:
 		_setup_render()
 		_geo = TruthGeo.new(_rd)
 		RenderingServer.frame_pre_draw.connect(_pre_draw)
 		RenderingServer.frame_post_draw.connect(_post_draw)
 	print("TRUTH on: %s every=%d png=%d geo=%d seed=%d %s %s" % [out_dir, every, png_every, geo_every, seed_value,
-		"live" if live else "capture", "pixels+geo" if _rd != null else "state + CPU geo (no RenderingDevice)"])
+		"live" if live else "capture", "pixels+geo" if _rd != null else ("state + native geo (no RenderingDevice)" if _geo != null else "state + floor and motion (no RenderingDevice, no native library)")])
+
+
+## The native library for a run without a graphics card (native/truth_native.c), or null when it is not built for
+## this platform: then truth_skin.gd gives the floor and motion, and never_inside is skipped.
+func _native() -> Object:
+	const CFG := "res://addons/truth/native/truth_native.cfg"
+	if not ClassDB.class_exists("TruthNative"):
+		var cf := ConfigFile.new()
+		if cf.load(CFG) != OK:
+			return null
+		var lib: String = cf.get_value("libraries", "%s.%s" % [OS.get_name().to_lower(), Engine.get_architecture_name()], "")
+		if lib == "" or not FileAccess.file_exists(lib):
+			return null
+		if GDExtensionManager.load_extension(CFG) != GDExtensionManager.LOAD_STATUS_OK:
+			return null
+	return ClassDB.instantiate("TruthNative")
 
 
 func stop() -> void:
-	if not active:
+	if not active or _stopping:
 		return
+	_stopping = true
+	# Live readbacks are 2-3 frames behind, and freeing their buffers with callbacks still owed crashes the engine at
+	# quit (access violation, 16 Dec). One blocking readback makes the device deliver every one in flight, here.
+	if live and _rd != null and not _queue.is_empty():
+		_rd.buffer_get_data(_stats, 0, 4)
 	active = false
+	_stopping = false
+	if _wr_thread != null:
+		_wr_mutex.lock()
+		_wr_quit = true
+		_wr_mutex.unlock()
+		_wr_sem.post()
+		_wr_thread.wait_to_finish()
+		_wr_thread = null
+		_wr_quit = false
 	for t in _png_tasks:
 		WorkerThreadPool.wait_for_task_completion(t)
+	_png_tasks.clear()
 	if _jsonl != null:
 		_jsonl.close()
 	_write_meta()
@@ -259,8 +310,8 @@ func stop() -> void:
 		if vp != null:
 			vp.queue_free()
 	var n := maxi(1, frames_written) * 1000.0
-	print("TRUTH off: %d frames (%d dropped), layer CPU ms/frame p50 %.2f p99 %.2f max %.2f; mean sync %.3f post %.3f async %.3f write %.3f; GPU ms/frame %.3f; CPU-skinned verts/frame %d" % [frames_written,
-		_queue.size(), cost_ms(0.5), cost_ms(0.99), cost_ms(1.0), _tm["sync"] / n, _tm["post"] / n, _tm["async"] / n, _tm["write"] / n, _gpu_ms / maxi(1, frames_written), (_skin.skinned if _skin != null else 0) / maxi(1, frames_written)])
+	print("TRUTH off: %d frames (%d dropped), layer CPU ms/frame p50 %.2f p99 %.2f max %.2f; mean sync %.3f post %.3f (geo %.3f, png %.3f) async %.3f write %.3f; GPU ms/frame %.3f; CPU-skinned verts/frame %d; wall ms/frame %.1f" % [frames_written,
+		_queue.size(), cost_ms(0.5), cost_ms(0.99), cost_ms(1.0), _tm["sync"] / n, _tm["post"] / n, _tm["geo"] / n, _tm["png"] / n, _tm["async"] / n, _tm["write"] / n, _gpu_ms / maxi(1, frames_written), (_skin.skinned if _skin != null else 0) / maxi(1, frames_written), (_wall1 - _wall0) / 1000.0 / maxi(1, frames_written - 2)])
 
 
 func _exit_tree() -> void:
@@ -288,7 +339,11 @@ func _headless_frame() -> void:
 	var t0 := Time.get_ticks_usec()
 	_adopt()
 	var rec := _record()
-	if _skin != null and rec["frame"] % geo_every == 0:
+	if _geo != null and rec["frame"] % geo_every == 0:
+		rec["geo"] = {}
+		_geo.measure(_entities, false, func(entity: String, d: Dictionary) -> void:
+			rec["geo"][entity] = d)
+	elif _skin != null and rec["frame"] % geo_every == 0:
 		rec["geo"] = {}
 		for e in _entities:
 			rec["geo"][e["name"]] = _skin.measure(e, true, true)
@@ -314,7 +369,11 @@ func _adopt() -> void:
 		assert(e["id"] <= 255, "at most 255 truth entities")
 		var t0 := Time.get_ticks_msec()
 		var tp := TruthParts.new()
-		tp.build(node, TruthParts.read_spec(p["parts_json"]))
+		var inner: Array = []   # entities inside this one keep their own meshes
+		for q in _pending + _entities:
+			if is_instance_valid(q["node"]) and node.is_ancestor_of(q["node"]):
+				inner.append(q["node"])
+		tp.build(node, TruthParts.read_spec(p["parts_json"]), inner)
 		tp.rules = tp.rules + _scene_rules.get(p["name"], [])
 		e["parts"] = tp
 		if not tp.materials.is_empty() and _mat_rows < MAT_ROWS:
@@ -322,6 +381,7 @@ func _adopt() -> void:
 			_mat_rows += 1
 		if _rd != null:
 			_make_twins(e)
+		if _geo != null:
 			_geo.add_entity(e)
 		if _skin != null:
 			_skin.add_entity(e)
@@ -565,11 +625,9 @@ func _post_draw() -> void:
 				_arrived(job, t))
 		else:
 			_apply_stats(rec, _rd.buffer_get_data(_stats).to_int32_array(), ncov)
+	var t_geo := Time.get_ticks_usec()
 	if geo_every > 0 and rec["frame"] % geo_every == 0:
 		rec["geo"] = {}
-		if _skin != null:
-			for e in _entities:
-				rec["geo"][e["name"]] = _skin.measure(e, false, true)
 		job["wait"] += _geo.measure(_entities, live, func(entity: String, d: Dictionary) -> void:
 			var t := Time.get_ticks_usec()
 			rec["geo"].get_or_add(entity, {}).merge(d)
@@ -577,6 +635,8 @@ func _post_draw() -> void:
 				_arrived(job, t))
 		if not live:
 			job["wait"] = 0
+	var t_png := Time.get_ticks_usec()
+	_tm["geo"] += t_png - t_geo
 	if png_every > 0 and rec["frame"] % png_every == 0:
 		var path := out_dir.path_join("id/%06d.png" % rec["frame"])
 		rec["id_png"] = "id/%06d.png" % rec["frame"]
@@ -586,17 +646,30 @@ func _post_draw() -> void:
 			_rd.texture_get_data_async(RenderingServer.texture_get_rd_texture(_vp_id.get_texture().get_rid()), 0, func(bytes: PackedByteArray) -> void:
 				var t := Time.get_ticks_usec()
 				var img := Image.create_from_data(size.x, size.y, false, Image.FORMAT_RGBA8, bytes)
-				_png_tasks.append(WorkerThreadPool.add_task(img.save_png.bind(path)))
+				_save_png(img, path)
 				_arrived(job, t))
 		else:
-			_vp_id.get_texture().get_image().save_png(path)
+			_save_png(_vp_id.get_texture().get_image(), path)
 	if rgb_every > 0 and not live and rec["frame"] % rgb_every == 0:
 		rec["rgb_png"] = "rgb/%06d.png" % rec["frame"]
 		cam.get_viewport().get_texture().get_image().save_png(out_dir.path_join(rec["rgb_png"]))
 	var dt := Time.get_ticks_usec() - t1
 	job["usec"] += dt
 	_tm["post"] += dt
+	_tm["png"] += Time.get_ticks_usec() - t_png
 	_flush()
+
+
+## The png is packed on a worker thread (160 ms a frame at 1080p on the main one). At most twice the processor
+## count wait at a time, so a slow disk holds the capture back instead of filling memory.
+func _save_png(img: Image, path: String) -> void:
+	_png_tasks.append(WorkerThreadPool.add_task(_png_job.bind(img, path)))   # bound: the task keeps the image alive
+	while not _png_tasks.is_empty() and (_png_tasks.size() > 2 * OS.get_processor_count() or WorkerThreadPool.is_task_completed(_png_tasks[0])):
+		WorkerThreadPool.wait_for_task_completion(_png_tasks.pop_front())
+
+
+static func _png_job(img: Image, path: String) -> void:
+	img.save_png(path)
 
 
 func _arrived(job: Dictionary, t_start: int) -> void:
@@ -609,8 +682,23 @@ func _arrived(job: Dictionary, t_start: int) -> void:
 
 ## Records leave in frame order, each once all its readbacks are in.
 func _flush() -> void:
-	while active and not _queue.is_empty() and _queue[0]["wait"] <= 0:
+	while active and not _queue.is_empty() and _queue[0]["wait"] <= 0 and (max_frames <= 0 or frames_written < max_frames):
 		_write(_queue.pop_front())
+
+
+## Live mode's writer thread. A record is read-only once it is written: listeners of frame_written must not change it.
+func _writer() -> void:
+	while true:
+		_wr_sem.wait()
+		_wr_mutex.lock()
+		var recs := _wr_recs
+		_wr_recs = []
+		var quit := _wr_quit
+		_wr_mutex.unlock()
+		for rec: Dictionary in recs:
+			_jsonl.store_line(JSON.stringify(rec))
+		if quit:
+			return
 
 
 func _dispatch_reduce(ncov: int) -> bool:
@@ -775,8 +863,10 @@ func _anim(e: Dictionary) -> Dictionary:
 	var length := 0.0
 	var tree := e["anim_tree"] as AnimationTree
 	var player := e["anim_player"] as AnimationPlayer
-	if is_instance_valid(tree) and tree.active and tree.tree_root is AnimationNodeStateMachine:
-		var pb := tree.get("parameters/playback") as AnimationNodeStateMachinePlayback
+	var sm_root := is_instance_valid(tree) and tree.tree_root is AnimationNodeStateMachine
+	var layered := is_instance_valid(tree) and tree.tree_root is AnimationNodeBlendTree and (tree.tree_root as AnimationNodeBlendTree).has_node(&"sm")
+	if is_instance_valid(tree) and tree.active and (sm_root or layered):   # layered: a BlendTree over a state machine "sm" (the game's bow layer)
+		var pb := tree.get("parameters/sm/playback" if layered else "parameters/playback") as AnimationNodeStateMachinePlayback
 		if pb != null:
 			clip = String(pb.get_current_node())
 			t = pb.get_current_play_position()
@@ -815,15 +905,27 @@ func _write(job: Dictionary) -> void:
 	var rec: Dictionary = job["rec"]
 	for entity: String in rec.get("geo", {}):
 		rec["geo"][entity]["worst"] = _worst(rec["geo"][entity])
-	_jsonl.store_line(JSON.stringify(rec))
+	if _wr_thread != null:
+		_wr_mutex.lock()
+		_wr_recs.append(rec)
+		_wr_mutex.unlock()
+		_wr_sem.post()
+	else:
+		_jsonl.store_line(JSON.stringify(rec))
 	last_frame = rec
 	frames_written += 1
+	if frames_written == 2:   # the first frame builds the entities
+		_wall0 = Time.get_ticks_usec()
+	_wall1 = Time.get_ticks_usec()
 	var dt := Time.get_ticks_usec() - t
 	_tm["write"] += dt
 	cost_usec.append(job["usec"] + dt)
 	frame_written.emit(rec)
-	if max_frames > 0 and frames_written >= max_frames:
-		stop()
+	if max_frames > 0 and frames_written >= max_frames and not _stopping:
+		if live:
+			stop.call_deferred()   # this is a readback callback: the device must not be stalled from inside one
+		else:
+			stop()
 		get_tree().quit(0)
 
 
@@ -836,7 +938,8 @@ func _write_meta() -> void:
 	var f := FileAccess.open(out_dir.path_join("meta.json"), FileAccess.WRITE)
 	f.store_string(JSON.stringify({"v": VERSION, "frames": frames_written, "seed": seed_value, "every": every,
 		"engine": Engine.get_version_info()["string"], "renderer": RenderingServer.get_current_rendering_method(),
-		"adapter": RenderingServer.get_video_adapter_name(), "pixels": _rd != null, "entities": _meta_entities,
+		"adapter": RenderingServer.get_video_adapter_name(), "pixels": _rd != null,
+		"geo": "gpu" if _rd != null else ("native" if _geo != null else "script"), "entities": _meta_entities,
 		"id_encoding": "R=entity id, G=part id, B=material id (0 = none), A=255 on geometry",
 		"live": live,
 		"cost_ms": {"p50": cost_ms(0.5), "p99": cost_ms(0.99), "max": cost_ms(1.0), "gpu_mean": _gpu_ms / maxi(1, frames_written)}}, " "))

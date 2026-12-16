@@ -27,6 +27,10 @@ measured and the full list of limits.
    nothing until started.
 2. Say what to track: `Truth.register(node, "critter", "res://critter/parts.json")`, or put the node in the group
    `truth_entity`. Without a parts.json the entity is one part.
+   A prop a character holds or wears (a bow, a saddle) is registered as an entity of its own, before the
+   character's first captured frame: it is then carved out of the character, with its own id, boxes and
+   visibility. Left unregistered, its triangles count as the character's `rest` part, and a `never_inside` rule
+   between the hand and the body fires on every frame the hand holds it.
 3. Run with `-- --truth=<dir>`, or call `Truth.start({"dir": dir})`. An entity's `qa_state()` dictionary, if it has
    one, is copied into its record.
 
@@ -34,6 +38,10 @@ Flags: `--truth-every=N --truth-png=N --truth-rgb=N --truth-geo=N --truth-frames
 --truth-live=1 --truth-lod0=1 --truth-rules=<json>`; they are described at the top of `truth.gd`. Capture mode (the default) reads back
 in the same frame, for `--write-movie` and `--fixed-fps` runs where the same seed must give the same bytes. Live
 mode reads back asynchronously, a few frames late, for runs that must keep their frame rate.
+`--truth-exact=1` is for checking the addon itself: `inside_cm` sums the solid angle of B's triangles around each
+candidate vertex, and normally 16 triangles far from the vertex count as one (their summed area vector), with the
+full sum only when that estimate lands within 0.05 of the threshold. The flag makes every candidate take the full
+sum; `--truth-exact=0|1` also writes `cand_<rule>` and `full_<rule>` (candidates, full sums) into each `geo` record.
 
 ## parts.json: the contract
 
@@ -81,7 +89,8 @@ adds up to 1.7), and 0.00 when 5 cm outside.
 The numbers are the GPU's: on the demo, 825 of 825 `low_cm` values within 10 cm of the floor are equal in both
 runs (a part that stays higher reports a lower bound instead), and so is every `step_cm` and `pop_cm`. `max_pop`
 catches the demo's planted clip at its first frame (9.21 cm). Motion is measured in the entity's own frame, so
-walking and turning don't count; use `--truth-every=1` for it, and `--truth-motion=0` to switch it off.
+walking and turning don't count; use `--truth-every=1` for it. With a graphics card the GPU measures step and
+pop on every vertex (live mode too); the CPU skips parts its bounds show moved under 2 cm and reports the bound.
 
 ## Tools (`addons/truth/tools`)
 
@@ -106,9 +115,19 @@ On two skinned game characters (12 and 14 parts, 50k triangles each), same setup
 runs byte-identical, IoU 1.0000 with `--truth-lod0=1` (Godot's automatic mesh LOD otherwise moves up to 0.7% of a
 far model's silhouette pixels away from its labels).
 
-All of this ran on a software renderer. Not measured yet: the cost per frame on a real GPU, and whether a real
-driver changes any of the numbers above. The layer writes its own cost into `meta.json` (`cost_ms`), so you can
-measure it on your machine.
+On a graphics card: Windows, NVIDIA RTX 3060, Godot 4.7.2 Forward+, 1920x1061, a game scene with six entities
+(two of 100k triangles with 16 parts, one of 45k with 12, three small ones; 245k triangles), 1289 frames with
+seven `never_inside` rules, floor, step and pop on every frame:
+
+- Live mode (`--truth-live=1`, no ID png): the layer takes 1.5 ms of main-thread CPU per frame at the median, 2.1 ms
+  at the 99th percentile, plus 0.6 ms of GPU time. Building the entities on the first frame takes 4.9 s.
+- Capture mode: 14 ms per frame with an ID png every 100 frames, about 36 ms with one on every frame (the png is
+  half of it).
+- Two runs of one seed give a byte-identical `truth.jsonl` (14.8 MB) and 1289 of 1289 identical ID pngs.
+
+Not measured: any other card or driver, macOS, and whether the software renderer and the NVIDIA card give the same
+numbers for one scene. The layer writes its own cost into `meta.json` (`cost_ms`), so you can measure it on your
+machine.
 
 ## Limits
 
