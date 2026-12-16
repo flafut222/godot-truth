@@ -89,7 +89,7 @@ same files. All flags, the file formats and the tools are in [docs/reference.md]
   graphics card is queued. Until then we don't know what it costs per frame, and we can't promise how it behaves on
   your driver.
 - It needs the Forward+ or Mobile renderer. With the Compatibility renderer or `--headless` you get no ID images
-  and no checks, only each object's position and state.
+  and no "inside" checks: only each object's position, state and clip, and the floor and pop checks.
 - It only sees MeshInstance3D nodes you registered. MultiMesh, particles, CSG, GridMap and sprites are invisible to
   it, and see-through surfaces count as solid.
 - "Same seed, same files" holds on one machine with one driver. We have not compared two machines.

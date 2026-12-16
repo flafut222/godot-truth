@@ -1,6 +1,6 @@
 extends Node3D
-## Truth over every clip of one character, no game around it: rest pose, then each clip sampled at --fps (default 30,
-## the same instants as research/check_rig.mjs). One TruthFrame per pose (tag "<clip>@<t>"), then a summary per clip:
+## Truth over every clip of one character, no game around it: rest pose, then each clip sampled at --fps (default 30).
+## One TruthFrame per pose (tag "<clip>@<t>"), then a summary per clip:
 ## floor_sink_cm (lowest non-tail part below the feet plane) and every never_inside rule, worst frame each.
 ## usage: godot --path game res://addons/truth/tools/clips.tscn -- --glb=<abs path | res://...> --parts=<parts.json>
 ##          --truth=<dir> [--fps=30] [--name=hero] [--clips=idle,walk | none] [--views=N | --yaws=0,90,180,270]
@@ -95,8 +95,9 @@ func _ready() -> void:
 			ap.pause()
 			for f in n + 1:
 				var t := dur * f / n
-				# jump clips: the floor counts only at t=0 and in the last 0.05 s, the game lifts the body (as check_rig.mjs)
+				# jump clips: the floor counts only at t=0 and in the last 0.05 s, the game lifts the body
 				model.set_meta(&"truth_on_floor", not (String(clip).containsn("jump") and t > 0.0 and t < dur - 0.05))
+				model.set_meta(&"truth_anim", {"clip": String(clip), "t": snappedf(t, 0.0001), "len": snappedf(dur, 0.0001), "phase": snappedf(t / dur if dur > 0.0 else 0.0, 0.0001)})
 				ap.seek(dur * f / n, true)
 				await _pose(String(clip), dur * f / n, summary)
 	summary["_cover"] = _cover

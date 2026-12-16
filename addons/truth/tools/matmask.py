@@ -88,8 +88,9 @@ def main():
     mats = spec["materials"]
     assert all(1 <= m["id"] <= 31 for m in mats), "material ids are 1..31"
     j, acc, image = load_glb(glb)
-    assert len(j["meshes"]) == 1, "one mesh (S2 after P3)"
-    prims = j["meshes"][0]["primitives"]
+    vis = [m for m in j["meshes"] if not m.get("name", "").endswith("_hard")]  # D13: *_hard truth proxies carry no UVs
+    assert len(vis) == 1, "one visible mesh (S2 after P3)"
+    prims = vis[0]["primitives"]
     names = [j["materials"][p["material"]].get("name", "") for p in prims]
     files = spec["material_mask"]
     if isinstance(files, str):
@@ -100,9 +101,17 @@ def main():
     default = next(m["id"] for m in mats if m.get("derive", {}).get("default"))
     by_name = {m["name"]: m["id"] for m in mats}
 
-    S = []   # per primitive: its triangles, texel -> triangle, and the material id per texel
-    for prim, name in zip(prims, names):
-        P, UV, I = acc(prim["attributes"]["POSITION"]), acc(prim["attributes"]["TEXCOORD_0"]), acc(prim["indices"]).reshape(-1, 3)
+    # D13: primitives that share one mask file (fur split off the body: same UVs, same maps) are stamped as one texture space
+    groups = {}
+    for prim, name in zip(prims, names): groups.setdefault(files[name], []).append((prim, name))
+    S = []   # per mask file: its triangles, texel -> triangle, and the material id per texel
+    for grp in groups.values():
+        prim, name = grp[0]
+        att = lambda k: np.concatenate([acc(q["attributes"][k]) for q, _ in grp])
+        offs = np.cumsum([0] + [len(acc(q["attributes"]["POSITION"])) for q, _ in grp])
+        P, UV = att("POSITION"), att("TEXCOORD_0")
+        I = np.concatenate([acc(q["indices"]).reshape(-1, 3) + o for (q, _), o in zip(grp, offs)])
+        JW = (att("JOINTS_0"), att("WEIGHTS_0")) if all("JOINTS_0" in q["attributes"] for q, _ in grp) else None
         mat = j["materials"][prim["material"]]
         base = image(mat["pbrMetallicRoughness"].get("baseColorTexture"))
         emis = image(mat.get("emissiveTexture"))
@@ -148,7 +157,7 @@ def main():
             del votes
         for mid, hit in keep:
             c[hit] = mid
-        S.append({"name": name, "prim": prim, "P": P, "I": I, "tri": tri, "cover": cover, "c": c, "rgb": rgb})
+        S.append({"name": name, "prim": prim, "JW": JW, "P": P, "I": I, "tri": tri, "cover": cover, "c": c, "rgb": rgb})
         del base, emis, lab, env, near
 
     # patches of one material on one part, largest first over the whole mesh (tusks)
@@ -156,13 +165,13 @@ def main():
         d = m.get("derive", {})
         if "of" not in d:
             continue
-        if not j.get("skins") or any("JOINTS_0" not in s["prim"]["attributes"] for s in S):
+        if not j.get("skins") or any(s["JW"] is None for s in S):
             print(f"MATMASK {m['name']}: SKIPPED, the glb has no skin, so part '{d['part']}' can't be found (run it on the rigged glb)")
             continue
         part_of_joint = np.array(bone_parts(j, spec))
         sels, Ps, Is, off = [], [], [], 0
         for s in S:
-            J, W = acc(s["prim"]["attributes"]["JOINTS_0"]), acc(s["prim"]["attributes"]["WEIGHTS_0"])
+            J, W = s["JW"]
             vpart = part_of_joint[J[np.arange(len(J)), W.argmax(1)]]
             I = s["I"]
             tpart = np.where(vpart[I[:, 1]] == vpart[I[:, 2]], vpart[I[:, 1]], vpart[I[:, 0]])

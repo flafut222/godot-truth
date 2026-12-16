@@ -2,7 +2,9 @@ extends RefCounted
 ## parts.json (the anatomical contract, machine-readable) applied to one entity: every triangle gets one part id.
 ## A part claims geometry by mesh label ("mesh": material name minus "<asset>_", else the node name) and/or by
 ## bone subtree ("bones": a vertex belongs to the subtree of its dominant bone; deeper subtrees win over
-## shallower ones and over mesh labels). No parts.json: one part, id 1 "all".
+## shallower ones and over mesh labels). A surface whose own material is named like a part's "mesh" label is that
+## part, also inside a mesh of several surfaces. "whole_mesh": true makes the label win over bones and materials
+## (a fur shell, or a hidden collision proxy that only the geometry rules use). No parts.json: one part, id 1 "all".
 ## Materials (optional): "materials": [{id, name, class}] with ids 1..31, and "material_mask": an 8-bit PNG next to
 ## parts.json in the mesh's UVs whose texel value is the material id (0 = not classified). The ID pass samples it
 ## per pixel (nearest). A mesh whose surfaces each have their own 0-1 UV space and texture set gives a map instead,
@@ -86,6 +88,7 @@ func build(root: Node, spec: Dictionary) -> void:
 	asset = spec.get("asset", String(root.name))
 	rules = spec.get("rules", [])
 	var mesh_part := {}      # label -> part id
+	var whole := {}          # part ids with "whole_mesh": their mesh label wins over bones and materials
 	var bone_parts: Array = []   # [[norm bone name, part id]]
 	var rest_part := 0       # "rest": true = the part of every triangle no mesh label or bone claims
 	var mat_id := {}         # material name -> id
@@ -118,6 +121,8 @@ func build(root: Node, spec: Dictionary) -> void:
 		var ml: Variant = p.get("mesh", [])
 		for label in (ml if ml is Array else [ml]):
 			mesh_part[String(label).to_lower()] = id
+		if p.get("whole_mesh", false):
+			whole[id] = true
 		for b in p.get("bones", []):
 			bone_parts.append([norm_bone(b), id])
 		if p.has("material"):
@@ -209,6 +214,12 @@ func build(root: Node, spec: Dictionary) -> void:
 			var ws: Variant = arr[Mesh.ARRAY_WEIGHTS]
 			var per := 0 if bs == null else (bs as PackedInt32Array).size() / vs.size()   # 4 or 8 influences
 			var mat := m.get_active_material(s)
+			# a surface whose own material names a part ("fur", or "<asset>_fur") is that part, whatever its mesh is
+			var surf_part0 := base_part
+			if mat != null and not spec.is_empty():
+				var sl := mat.resource_name.to_lower()
+				surf_part0 = int(mesh_part.get(sl, mesh_part.get(sl.substr(sl.find("_") + 1), base_part)))
+			var keep: bool = whole.has(surf_part0)
 			var mat_name := "" if masks.has("") or mat == null else mat.resource_name
 			var sm: Dictionary = masks.get(mat_name, {})   # this surface's mask: its UVs, its texture set
 			mask_used[mat_name] = true
@@ -223,7 +234,7 @@ func build(root: Node, spec: Dictionary) -> void:
 			vpart.resize(vs.size())
 			var v0 := pend_part.size()
 			for v in vs.size():
-				var part := base_part
+				var part := surf_part0
 				var o := v * per
 				var b4 := [0, 0, 0, 0]
 				var w4 := [1.0, 0.0, 0.0, 0.0]
@@ -243,7 +254,7 @@ func build(root: Node, spec: Dictionary) -> void:
 						w4[k] = -order[k][0] / sum if sum > 0.0 else (1.0 if k == 0 else 0.0)
 						if w4[k] > w4[best]:
 							best = k
-					if not bone_to_part.is_empty():
+					if not bone_to_part.is_empty() and not keep:
 						var bp: int = bone_to_part[bind_bone[b4[best]]]
 						if bp != 0:
 							part = bp
@@ -260,7 +271,7 @@ func build(root: Node, spec: Dictionary) -> void:
 			# triangles painted with a claimed material (3 of 4 samples: centre and halfway to each corner) go to
 			# that part, with their vertices
 			var claim := PackedInt32Array()
-			if uvs != null and not mat_part.is_empty():
+			if uvs != null and not mat_part.is_empty() and not keep:
 				claim.resize(idx.size() / 3)
 				claim.fill(0)
 				for t in range(0, idx.size() - 2, 3):

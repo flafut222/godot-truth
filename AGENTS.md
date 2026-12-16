@@ -60,7 +60,8 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json xvfb-run -a \
   godot --rendering-driver vulkan --path . --fixed-fps 30 -- --truth=out --truth-rgb=1
 ```
 
-`--headless` is not enough: without a rendering device the addon writes state only, no ID images.
+`--headless` is not enough for this: without a rendering device there are no ID images and no `never_inside`.
+It does give state, the playing clip and the floor, step and pop checks (see reference.md, "Without a graphics card").
 
 ## Use it from your agent
 
@@ -110,8 +111,8 @@ What to assert:
   that line, not the render: it says what broke, where, and by how much.
 - `TRUTH PASS labels` and `coverage` must pass too. If they fail, the capture is incomplete (a node not
   registered, a part missing from parts.json) and the other rules can't be trusted.
-- A rule that fails with "no frame carries the data it needs" means the run had no rendering device, for example
-  because of `--headless`.
+- `TRUTH SKIP` means the run had no rendering device (`--headless`) and the rule needs one. A rule that fails
+  with "no frame carries the data it needs" never saw a frame it applies to (check its `when` and part names).
 - The capture writes `truth.jsonl` with one line of numbers per frame and an ID image per frame. Read those
   directly if you need more than pass/fail.
 

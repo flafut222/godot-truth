@@ -10,11 +10,15 @@ extends Node
 ##   - state: node.qa_state() if it exists, plus transform; CharacterBody3D adds velocity and on_floor
 ##   - per part: px (visible), box, solo_px/solo_box (as if nothing hid it), vis = px / solo_px, occ {entity.part: px}
 ##   - per material (entities with a mask): px, box
-##   - geo: clipping measured on the skinned, part-labelled geometry itself (truth_geo.gd): cm inside / below floor
+##   - geo: clipping measured on the skinned, part-labelled geometry itself (truth_geo.gd): cm inside / below floor;
+##     and on the CPU (truth_skin.gd) how far a part stepped or popped since the last frame, plus the floor check
+##     for runs without a RenderingDevice. geo.<entity>.worst names the worst part of each.
+##   - anim: {clip, t, len, phase} of the entity's AnimationTree state machine or playing AnimationPlayer
 ## How: twin instances of every tracked mesh live in a private scenario (the game world is never touched), sharing the
 ## source skeleton; an ID viewport and a coverage viewport (one additive bit per part, stencil keeps it idempotent)
 ## follow the active camera; one compute pass reduces both to the per-part numbers. Needs a RenderingDevice
-## (Forward+/Mobile; under xvfb + lavapipe in WSL). With --headless it still writes state-only TruthFrames.
+## (Forward+/Mobile; under xvfb + lavapipe in WSL). With --headless it writes state, anim and the CPU geo checks
+## (low_cm, step_cm, pop_cm): no pixels, no never_inside.
 ##
 ## Flags: --truth=<dir> --truth-every=N (capture every Nth drawn frame, default 1) --truth-png=N (ID png every Nth
 ## captured frame, 0 = never, default 1) --truth-res=WxH (default: the window) --truth-seed=S (seeds the global RNG)
@@ -24,6 +28,8 @@ extends Node
 ## --truth-live=1: real-time mode. Readbacks are asynchronous (a record is written 2-3 frames after its frame, same
 ## content; the last few frames before exit are dropped) and ID pngs default to off. Capture mode (the default) reads
 ## back in the same frame: use it under Movie Maker (--write-movie + --fixed-fps), where frame time does not matter.
+## --truth-motion=0|1: step_cm and pop_cm (default 1, 0 in live mode: they cost CPU time, see truth_skin.gd)
+## --truth-rules=<json>: scene rules {entity name: [rules]}, added to those of the entity's parts.json (add_rules()).
 ## --truth-lod0=1: the game draws every mesh at full detail. The ID image is always the full mesh, so without this a
 ## far-away model, drawn by the game at a lower LOD, differs from its labels by a few silhouette pixels (under 1%).
 
@@ -31,6 +37,7 @@ signal frame_written(frame: Dictionary)
 
 const TruthParts := preload("truth_parts.gd")   # preloaded, not global classes: the addon adds one name, the Truth autoload
 const TruthGeo := preload("truth_geo.gd")
+const TruthSkin := preload("truth_skin.gd")
 const VERSION := 1
 const MAX_SLOTS := 64      # (entity, part) pairs with pixel stats
 const COV_BITS := 33       # of those, the first 33 also get coverage bits (11 per RGB16F channel)
@@ -143,11 +150,15 @@ var _t0 := 0
 var _frames_begun := 0
 var _t_pre_end := 0
 var _geo: TruthGeo
+var _skin: TruthSkin               # CPU checks: motion, and the floor when there is no RenderingDevice
+var _headless_due := false
 var _tm := {"sync": 0, "post": 0, "async": 0, "write": 0}   # main-thread usec totals per stage
 var _gpu_ms := 0.0                 # summed GPU render time of the two truth viewports (Godot's own measure)
 var _queue: Array = []             # records waiting for their readbacks, in frame order
 var _png_tasks: Array = []
 var _meta_entities: Array = []     # every entity seen in this run, for meta.json
+var _last_id := 0
+var _scene_rules := {}             # entity name -> [rules] from --truth-rules / add_rules()
 
 
 func _ready() -> void:
@@ -163,6 +174,8 @@ func _ready() -> void:
 		elif a.begins_with("--truth-rgb="): opts["rgb"] = int(a.trim_prefix("--truth-rgb="))
 		elif a.begins_with("--truth-live="): opts["live"] = int(a.trim_prefix("--truth-live=")) != 0
 		elif a.begins_with("--truth-lod0="): opts["lod0"] = int(a.trim_prefix("--truth-lod0=")) != 0
+		elif a.begins_with("--truth-motion="): opts["motion"] = int(a.trim_prefix("--truth-motion=")) != 0
+		elif a.begins_with("--truth-rules="): opts["rules"] = a.trim_prefix("--truth-rules=")
 		elif a.begins_with("--truth-res="):
 			var wh := a.trim_prefix("--truth-res=").split("x")
 			opts["res"] = Vector2i(int(wh[0]), int(wh[1]))
@@ -173,6 +186,14 @@ func _ready() -> void:
 ## A tracked object: every MeshInstance3D under `node` is labelled with this entity and its parts.json part ids.
 func register(node: Node3D, entity_name: String, parts_json: String = "") -> void:
 	_pending.append({"node": node, "name": entity_name, "parts_json": parts_json})
+
+
+## Rules of the scene, on top of the ones in an entity's parts.json: the place for a rule about two entities, such
+## as {"name": "rider_not_in_mount", "kind": "never_inside", "a": ["*"], "b": ["*"], "b_entity": "mount", "max_cm": 2}.
+## They belong to `entity_name` (the A side) and are judged by check.py like its own. Call before its first frame.
+func add_rules(entity_name: String, rules: Array) -> void:
+	assert(_entity_named(entity_name).is_empty(), "Truth.add_rules: %s is already captured" % entity_name)
+	_scene_rules[entity_name] = _scene_rules.get(entity_name, []) + rules
 
 
 func start(opts: Dictionary) -> void:
@@ -189,6 +210,11 @@ func start(opts: Dictionary) -> void:
 	res = opts.get("res", Vector2i.ZERO)
 	seed_value = opts.get("seed", 0)
 	seed(seed_value)
+	if opts.has("rules"):
+		var j: Variant = JSON.parse_string(FileAccess.get_file_as_string(opts["rules"]))
+		assert(j is Dictionary, "--truth-rules needs a json object {entity name: [rules]}: " + opts["rules"])
+		for k in j:
+			add_rules(k, j[k])
 	if opts.get("lod0", false):   # the labels are the full mesh: make the game draw that one too
 		get_tree().root.mesh_lod_threshold = 0.0
 	DirAccess.make_dir_recursive_absolute(out_dir.path_join("id"))
@@ -196,13 +222,15 @@ func start(opts: Dictionary) -> void:
 	assert(_jsonl != null, "Truth cannot write " + out_dir)
 	_rd = RenderingServer.get_rendering_device()
 	active = true
+	if geo_every > 0 and (_rd == null or opts.get("motion", not live)):
+		_skin = TruthSkin.new()
 	if _rd != null:
 		_setup_render()
 		_geo = TruthGeo.new(_rd)
 		RenderingServer.frame_pre_draw.connect(_pre_draw)
 		RenderingServer.frame_post_draw.connect(_post_draw)
 	print("TRUTH on: %s every=%d png=%d geo=%d seed=%d %s %s" % [out_dir, every, png_every, geo_every, seed_value,
-		"live" if live else "capture", "pixels+geo" if _rd != null else "state only (no RenderingDevice)"])
+		"live" if live else "capture", "pixels+geo" if _rd != null else "state + CPU geo (no RenderingDevice)"])
 
 
 func stop() -> void:
@@ -222,6 +250,8 @@ func stop() -> void:
 	_entities.clear()
 	if _geo != null:
 		_geo.free_all()
+	if _skin != null:
+		_skin.free_all()
 	for rid in [_pipeline, _shader, _lut, _stats, _sampler]:
 		if rid.is_valid():
 			_rd.free_rid(rid)
@@ -229,8 +259,8 @@ func stop() -> void:
 		if vp != null:
 			vp.queue_free()
 	var n := maxi(1, frames_written) * 1000.0
-	print("TRUTH off: %d frames (%d dropped), layer CPU ms/frame p50 %.2f p99 %.2f max %.2f; mean sync %.3f post %.3f async %.3f write %.3f; GPU ms/frame %.3f" % [frames_written,
-		_queue.size(), cost_ms(0.5), cost_ms(0.99), cost_ms(1.0), _tm["sync"] / n, _tm["post"] / n, _tm["async"] / n, _tm["write"] / n, _gpu_ms / maxi(1, frames_written)])
+	print("TRUTH off: %d frames (%d dropped), layer CPU ms/frame p50 %.2f p99 %.2f max %.2f; mean sync %.3f post %.3f async %.3f write %.3f; GPU ms/frame %.3f; CPU-skinned verts/frame %d" % [frames_written,
+		_queue.size(), cost_ms(0.5), cost_ms(0.99), cost_ms(1.0), _tm["sync"] / n, _tm["post"] / n, _tm["async"] / n, _tm["write"] / n, _gpu_ms / maxi(1, frames_written), (_skin.skinned if _skin != null else 0) / maxi(1, frames_written)])
 
 
 func _exit_tree() -> void:
@@ -249,10 +279,20 @@ func _process(_dt: float) -> void:
 	if active and _rd == null:   # headless: no draw signals worth trusting, one state-only record per frame
 		_drawn += 1
 		if (_drawn - 1) % every == 0:
-			var t0 := Time.get_ticks_usec()
-			_adopt()
-			var rec := _record()
-			_write({"rec": rec, "wait": 0, "usec": Time.get_ticks_usec() - t0})
+			_headless_frame.call_deferred()   # after this frame's skeleton updates, which are deferred too
+
+
+func _headless_frame() -> void:
+	if not active:
+		return
+	var t0 := Time.get_ticks_usec()
+	_adopt()
+	var rec := _record()
+	if _skin != null and rec["frame"] % geo_every == 0:
+		rec["geo"] = {}
+		for e in _entities:
+			rec["geo"][e["name"]] = _skin.measure(e, true, true)
+	_write({"rec": rec, "wait": 0, "usec": Time.get_ticks_usec() - t0})
 
 
 # ---------------------------------------------------------------- entities
@@ -269,11 +309,13 @@ func _adopt() -> void:
 		var node: Node3D = p["node"]
 		if not is_instance_valid(node) or not node.is_inside_tree():
 			continue
-		var e := {"id": _entities.size() + 1, "name": p["name"], "node": node, "twins": [], "slots": {}, "parts": null, "mat_row": -1}
+		_last_id += 1   # never reused within a run, also after an entity left
+		var e := {"id": _last_id, "name": p["name"], "node": node, "twins": [], "slots": {}, "parts": null, "mat_row": -1}
 		assert(e["id"] <= 255, "at most 255 truth entities")
 		var t0 := Time.get_ticks_msec()
 		var tp := TruthParts.new()
 		tp.build(node, TruthParts.read_spec(p["parts_json"]))
+		tp.rules = tp.rules + _scene_rules.get(p["name"], [])
 		e["parts"] = tp
 		if not tp.materials.is_empty() and _mat_rows < MAT_ROWS:
 			e["mat_row"] = _mat_rows
@@ -281,6 +323,8 @@ func _adopt() -> void:
 		if _rd != null:
 			_make_twins(e)
 			_geo.add_entity(e)
+		if _skin != null:
+			_skin.add_entity(e)
 		_entities.append(e)
 		_meta_entities.append({"id": e["id"], "name": e["name"], "asset": tp.asset, "parts": tp.parts, "rules": tp.rules,
 			"tris": tp.tris_total, "unlabelled_tris": tp.unlabelled_tris, "materials": tp.materials, "material_mask": tp.mask_file})
@@ -303,6 +347,8 @@ func _free_entity(e: Dictionary) -> void:
 	e["twins"] = []
 	if _geo != null:
 		_geo.remove_entity(e)
+	if _skin != null:
+		_skin.remove_entity(e)
 
 
 func _id_material(entity: int, part: int, cull: int, mask: Texture2D) -> ShaderMaterial:
@@ -521,9 +567,12 @@ func _post_draw() -> void:
 			_apply_stats(rec, _rd.buffer_get_data(_stats).to_int32_array(), ncov)
 	if geo_every > 0 and rec["frame"] % geo_every == 0:
 		rec["geo"] = {}
+		if _skin != null:
+			for e in _entities:
+				rec["geo"][e["name"]] = _skin.measure(e, false, true)
 		job["wait"] += _geo.measure(_entities, live, func(entity: String, d: Dictionary) -> void:
 			var t := Time.get_ticks_usec()
-			rec["geo"][entity] = d
+			rec["geo"].get_or_add(entity, {}).merge(d)
 			if live:
 				_arrived(job, t))
 		if not live:
@@ -659,6 +708,13 @@ func parts_of(entity_name: String) -> Array:
 	return []
 
 
+func _entity_named(entity_name: String) -> Dictionary:
+	for e in _entities:
+		if e["name"] == entity_name:
+			return e
+	return {}
+
+
 func _entity(id: int) -> Dictionary:
 	for e in _entities:
 		if e["id"] == id:
@@ -685,6 +741,9 @@ func _record() -> Dictionary:
 			for m in [&"state_name", &"current_clip"]:
 				if node.has_method(m):
 					d[String(m)] = node.call(m)
+		var anim := _anim(e)
+		if not anim.is_empty():
+			d["anim"] = anim
 		var ps: Array = []
 		for p in (e["parts"] as TruthParts).parts:
 			ps.append({"id": p["id"], "name": p["name"]})
@@ -699,9 +758,63 @@ func _record() -> Dictionary:
 		"tag": tag, "entities": ents}
 
 
+## What the entity is playing: the state machine of its AnimationTree (the current state, its position and length),
+## else its playing AnimationPlayer. A tool that poses by seek() says it itself with meta truth_anim.
+func _anim(e: Dictionary) -> Dictionary:
+	var node: Node3D = e["node"]
+	if node.has_meta(&"truth_anim"):
+		return node.get_meta(&"truth_anim")
+	if not e.has("anim_tree") or (e["anim_tree"] == null and e["anim_player"] == null and e["anim_tries"] < 30):
+		var trees := node.find_children("*", "AnimationTree", true, false)
+		var players := node.find_children("*", "AnimationPlayer", true, false)
+		e["anim_tree"] = trees[0] if trees.size() > 0 else null
+		e["anim_player"] = players[0] if players.size() > 0 else null
+		e["anim_tries"] = e.get("anim_tries", 0) + 1
+	var clip := ""
+	var t := 0.0
+	var length := 0.0
+	var tree := e["anim_tree"] as AnimationTree
+	var player := e["anim_player"] as AnimationPlayer
+	if is_instance_valid(tree) and tree.active and tree.tree_root is AnimationNodeStateMachine:
+		var pb := tree.get("parameters/playback") as AnimationNodeStateMachinePlayback
+		if pb != null:
+			clip = String(pb.get_current_node())
+			t = pb.get_current_play_position()
+			length = pb.get_current_length()
+	elif is_instance_valid(player) and player.is_playing():
+		clip = String(player.current_animation)
+		t = player.current_animation_position
+		length = player.current_animation_length
+	if clip == "":
+		return {}
+	return {"clip": clip, "t": _r(t, 0.0001), "len": _r(length, 0.0001), "phase": _r(fposmod(t / length, 1.0) if length > 0.0 else 0.0, 0.0001)}
+
+
+## The worst part of each geo measure, so a reader need not scan the per-part tables.
+static func _worst(geo: Dictionary) -> Dictionary:
+	var w := {}
+	for pair in [["low_cm", "floor", -1.0], ["step_cm", "step", 1.0], ["pop_cm", "pop", 1.0]]:
+		var table: Dictionary = geo.get(pair[0], {})
+		var best := ""
+		for part: String in table:
+			if best == "" or table[part] * pair[2] > table[best] * pair[2]:
+				best = part
+		if best != "":
+			w[pair[1]] = {"part": best, "cm": table[best] * pair[2]}   # floor: cm below the feet plane
+	var rule := ""
+	for r: String in geo.get("inside_cm", {}):
+		if rule == "" or geo["inside_cm"][r] > geo["inside_cm"][rule]:
+			rule = r
+	if rule != "":
+		w["inside"] = {"rule": rule, "part": geo.get("inside_part", {}).get(rule, ""), "cm": geo["inside_cm"][rule]}
+	return w
+
+
 func _write(job: Dictionary) -> void:
 	var t := Time.get_ticks_usec()
 	var rec: Dictionary = job["rec"]
+	for entity: String in rec.get("geo", {}):
+		rec["geo"][entity]["worst"] = _worst(rec["geo"][entity])
 	_jsonl.store_line(JSON.stringify(rec))
 	last_frame = rec
 	frames_written += 1

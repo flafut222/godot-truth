@@ -13,7 +13,12 @@ measured and the full list of limits.
   `solo_px`/`solo_box` (the part as if nothing hid it), `vis` and `occ` (which part of which entity hides how many of
   its pixels). Per material `px` and `box`.
 - `geo`: clipping measured on the skinned triangles, not on pixels, so it holds from any camera: how far each part
-  is below the floor, and how deep part A is inside part B (winding number), in cm.
+  is below the floor (`low_cm`), how deep part A is inside part B (`inside_cm`, winding number; `inside_part` names
+  the part that is deepest), how far each part moved since the last frame (`step_cm`) and how far it is from where
+  constant velocity would have put it (`pop_cm`: a teleport, a snapped pose, a clip that starts without a blend),
+  all in cm. `geo.<entity>.worst` names the worst part of each.
+- `anim`: the clip an entity plays, with its time, length and phase (an AnimationTree state machine's current
+  state, else the playing AnimationPlayer).
 - `meta.json`: entities, parts, rules, triangle counts and what the layer cost.
 
 ## Use
@@ -26,7 +31,7 @@ measured and the full list of limits.
    one, is copied into its record.
 
 Flags: `--truth-every=N --truth-png=N --truth-rgb=N --truth-geo=N --truth-frames=N --truth-res=WxH --truth-seed=S
---truth-live=1 --truth-lod0=1`; they are described at the top of `truth.gd`. Capture mode (the default) reads back
+--truth-live=1 --truth-lod0=1 --truth-rules=<json>`; they are described at the top of `truth.gd`. Capture mode (the default) reads back
 in the same frame, for `--write-movie` and `--fixed-fps` runs where the same seed must give the same bytes. Live
 mode reads back asynchronously, a few frames late, for runs that must keep their frame rate.
 
@@ -40,9 +45,43 @@ mode reads back asynchronously, a few frames late, for runs that must keep their
 
 A part claims triangles by mesh (the material's name, else the node's), by bone subtree (the vertex's strongest
 bone; deeper subtrees win), or by painted material; `"rest": true` takes what is left. Rule kinds:
-`never_inside`, `never_below_floor`, `never_hidden_by`, `min_visible`. The game only writes truth; `check.py`
+`never_inside`, `never_below_floor`, `max_pop`, `max_step`, `never_hidden_by`, `min_visible`. The game only writes truth; `check.py`
 judges it afterwards. Optional `materials` plus a `material_mask` PNG in the mesh's UVs (texel = material id) give
 a material id per pixel on one-atlas meshes; `truth_parts.gd` has the details.
+
+
+### Rules about two entities
+
+A rule that needs two entities (a rider inside its mount) belongs to the scene, not to either model. Put it in a
+scene rules file, `{entity name: [rules]}`, and start the game with `--truth-rules=<file>`, or call
+`Truth.add_rules(entity, rules)` before the first frame:
+
+```json
+{"rider": [{"name": "rider_not_in_mount", "kind": "never_inside", "a": ["*"], "b": ["*"], "b_entity": "mount",
+            "max_cm": 2.0, "when": {"state_name": ["mount", "ride"]}}]}
+```
+
+- `b_entity` takes B from another entity. It is measured in world space, on the frames where both exist.
+- `"*"` in `a` or `b` means every part; `a_not` / `b_not` leave parts out of it (a fur shell the rider may sink
+  into).
+- `reach_cm` is how far from B's vertices an A vertex may be and still be looked at. It is also the deepest depth
+  the rule can report: 12 by default, 100 with `b_entity`.
+- `when` works on every rule kind: only frames where the entity's record (or its `state`) has one of those values
+  count; `when_not` leaves those frames out. A rule that no frame can answer fails.
+
+The rules are copied into `meta.json`, so `check.py` judges them with no extra flag. Checked on a 1 m ball and a
+2 cm cube pushed 3, 10, 30 and 60 cm under its surface: read 4.42, 11.37, 31.45 and 61.60 cm (the cube's far corner
+adds up to 1.7), and 0.00 when 5 cm outside.
+
+### Without a graphics card
+
+`--headless` has no rendering device, so no ID images and no `never_inside`. It still writes state, `anim`,
+`low_cm`, `step_cm` and `pop_cm`: those are skinned on the CPU (`truth_skin.gd`), and `check.py` judges
+`never_below_floor`, `max_pop` and `max_step` from them and prints `TRUTH SKIP` for the rules it can't answer.
+The numbers are the GPU's: on the demo, 825 of 825 `low_cm` values within 10 cm of the floor are equal in both
+runs (a part that stays higher reports a lower bound instead), and so is every `step_cm` and `pop_cm`. `max_pop`
+catches the demo's planted clip at its first frame (9.21 cm). Motion is measured in the entity's own frame, so
+walking and turning don't count; use `--truth-every=1` for it, and `--truth-motion=0` to switch it off.
 
 ## Tools (`addons/truth/tools`)
 
@@ -73,7 +112,8 @@ measure it on your machine.
 
 ## Limits
 
-- Needs Forward+ or Mobile (a RenderingDevice). With `--headless` it writes state only.
+- Pixels and `never_inside` need Forward+ or Mobile (a RenderingDevice). `--headless` gives state, `anim` and the
+  CPU checks (floor, step, pop).
 - Godot 4.5 or newer (stencil in spatial shaders); tested on 4.7.2 only.
 - The ID image is always the full-detail mesh; `--truth-lod0=1` makes the game draw that too.
 - 64 (entity, part) pairs get pixel numbers, the first 33 also `solo` and `occ`; 8 entities get material numbers.
