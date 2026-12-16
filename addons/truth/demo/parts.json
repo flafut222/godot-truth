@@ -1,0 +1,18 @@
+{
+ "asset": "critter",
+ "note": "The contract for the demo rig: which mesh is which part, and what must never happen. Own left = +x, head = +z.",
+ "parts": [
+  {"id": 1, "name": "body", "class": "torso", "mesh": "body"},
+  {"id": 2, "name": "head", "class": "head", "mesh": "head"},
+  {"id": 3, "name": "tail", "class": "tail", "mesh": "tail"},
+  {"id": 4, "name": "leg_fl", "class": "leg", "mesh": "leg_fl"},
+  {"id": 5, "name": "leg_fr", "class": "leg", "mesh": "leg_fr"},
+  {"id": 6, "name": "leg_hl", "class": "leg", "mesh": "leg_hl"},
+  {"id": 7, "name": "leg_hr", "class": "leg", "mesh": "leg_hr"}
+ ],
+ "rules": [
+  {"name": "tail_not_in_body", "kind": "never_inside", "a": ["tail"], "b": ["body"], "max_cm": 1.0},
+  {"name": "legs_not_below_floor", "kind": "never_below_floor", "a": ["leg_fl", "leg_fr", "leg_hl", "leg_hr"], "max_cm": 0.5},
+  {"name": "head_seen", "kind": "min_visible", "a": ["head"], "min": 0.9}
+ ]
+}

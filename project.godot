@@ -1,0 +1,16 @@
+; Demo project for the Truth addon (addons/truth). Godot 4.5 or newer.
+config_version=5
+
+[application]
+
+config/name="Truth demo"
+run/main_scene="res://addons/truth/demo/demo.tscn"
+config/features=PackedStringArray("4.5", "Forward Plus")
+
+[autoload]
+
+Truth="*res://addons/truth/truth.gd"
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/truth/plugin.cfg")
