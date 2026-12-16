@@ -9,6 +9,26 @@ tail went through a body or a foot sank into the floor. A script can't tell that
 knows it exactly, so we made the engine say it. Unity has the Perception package for this. For Godot we found
 nothing, so this is our attempt.
 
+## If you run coding agents on a Godot project
+
+This is mostly why it exists. An agent can't watch a clip and notice a tail going through a body, and asking a
+vision model costs tokens and can still miss it. With this addon the agent reads numbers instead: which pixel is
+which part, how many cm one part sits inside another or below the floor, how much of each part is hidden, and
+every part's box, on every frame. So it can judge its own build and fix it before anyone looks.
+
+What you can do with it:
+
+- a check in the agent's loop or in CI that fails when a tail goes into the body or a foot goes into the floor
+- every frame of every animation of a character an agent generated, checked against rules in a json file
+- exact masks and boxes to feed a QA judge or to train a detector
+
+On one of our own characters, it measured the trunk tip 15 cm and the tail 11.6 cm below the floor in a new
+attack animation. No rule covered that yet, and nobody had to watch the clip. The agent that made the animation
+fixed it. The same check now reads 0.00 cm, and it is a rule.
+
+To start, point your agent at [AGENTS.md](AGENTS.md). It has the commands, what to assert and the exit
+codes. Or try the demo below first.
+
 ![The demo. Left: what the game draws. Right: the ID image of the same frame.](addons/truth/docs/demo.jpg)
 
 On the left is what the game draws. On the right is the ID image of the same frame, one flat colour per part. In

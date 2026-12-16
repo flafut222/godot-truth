@@ -8,7 +8,7 @@ same form; the layer itself only reads the PNG.
   derive.keep: true         exempt from the majority vote that removes speckle (small bright things: glow)
   derive.of + part + largest: the N largest connected patches of material `of` on the triangles of part `part`
                             (bone subtree, as the layer assigns it) become this material (tusks fused to a head)
-A glb whose primitives each have their own UV space and texture set (mammoth P12: "body", "hero") gets one mask per
+A glb whose primitives each have their own UV space and texture set (say "body" and "hero") gets one mask per
 primitive: parts.json then holds "material_mask": {"<glb material name>": "<png>"}, and the rules run on each
 primitive's own maps; an `of` rule picks its patches over the whole mesh.
 --init 'dir/s2b_{}_mask.png': an authored mask per primitive ({} = glb material name, same ids, 0 = outside the

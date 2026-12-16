@@ -62,6 +62,62 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json xvfb-run -a \
 
 `--headless` is not enough: without a rendering device the addon writes state only, no ID images.
 
+## Use it from your agent
+
+To check a model in your own project:
+
+1. Copy `addons/truth` into the project and enable the plugin in the editor. With no editor, add the autoload to
+   `project.godot` yourself, which is all the plugin does:
+
+   ```
+   [autoload]
+   Truth="*res://addons/truth/truth.gd"
+   ```
+
+2. Write a `parts.json` for the model: its parts, and the rules it must hold. Start from
+   `addons/truth/demo/parts.json`. A rule looks like "tail never more than 1 cm inside body" or "legs never more
+   than 0.5 cm below the floor". The rule kinds are listed at the top of `tools/check.py`.
+3. Record every animation clip of the model and check it:
+
+   ```
+   godot --path . res://addons/truth/tools/clips.tscn -- --glb="$PWD/model/model.glb" \
+     --parts=res://model/parts.json --name=model --truth=out --truth-rgb=1
+   python addons/truth/tools/check.py out
+   ```
+
+   `--glb` takes the absolute path of a .glb file, which needs no import. It also takes a `res://` path, but only
+   after the project was imported once (`godot --headless --import --path .`). `--name` is the name the model gets
+   in the output lines. Like the demo, this needs a display and a Vulkan driver; on a machine with neither, put
+   the `VK_ICD_FILENAMES=... xvfb-run -a` prefix from "Run it" in front and add `--rendering-driver vulkan`.
+
+   To check the model inside your running game instead, register it once
+   (`Truth.register($Model, "model", "res://model/parts.json")`) and start the game with
+   `godot --path . --fixed-fps 30 -- --truth=out --truth-frames=300`. It records 300 frames and quits.
+
+Exit codes:
+
+- `clips.tscn` exits 0 when it recorded every clip, and 1 when it could not start. Then it prints one line,
+  `TRUTH ERROR clips: <reason>`. Exit 0 says nothing about the rules.
+- `check.py` exits 0 when every rule passes. It exits 1 when any rule fails, and also when the capture is missing
+  or unreadable (a Python error instead of `TRUTH` lines). Gate on this one.
+- A script error in your own game can leave Godot running without quitting. Put a timeout around the capture.
+
+What to assert:
+
+- The last line is `TRUTH RESULT PASS`.
+- Each rule prints one line, `TRUTH PASS` or `TRUTH FAIL`, with the worst value, the frame and the clip, for
+  example `TRUTH FAIL critter.tail_not_in_body 9.34 cm (<= 1.0) worst at frame 142 tuck@0.733`. Give your agent
+  that line, not the render: it says what broke, where, and by how much.
+- `TRUTH PASS labels` and `coverage` must pass too. If they fail, the capture is incomplete (a node not
+  registered, a part missing from parts.json) and the other rules can't be trusted.
+- A rule that fails with "no frame carries the data it needs" means the run had no rendering device, for example
+  because of `--headless`.
+- The capture writes `truth.jsonl` with one line of numbers per frame and an ID image per frame. Read those
+  directly if you need more than pass/fail.
+
+The clipping and floor checks measure the animated triangles, so they don't depend on the camera. The pixel checks
+(hidden, visible) do.
+
 ## Check a change
 
 1. Run the demo twice into two folders and compare them. Everything except `meta.json` must be identical

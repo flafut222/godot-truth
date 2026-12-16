@@ -2,7 +2,7 @@
 """Label coverage of one entity, measured on the pictures themselves: of the pixels the game's own render shows
 (rgb/<frame>.png against the clear colour of clips.tscn, magenta), how many carry the entity's id with a part id
 and a material id in id/<frame>.png. Needs a run with --truth-rgb=N.
-usage: cover.py <truth dir> [--entity mammoth] [--min 0.98] [--sheet out.jpg]   exit 0 = every frame >= --min
+usage: cover.py <truth dir> [--entity name] [--min 0.98] [--sheet out.jpg]   exit 0 = every frame >= --min
 The sheet shows up to 4 frames: render | parts | materials."""
 import json, sys
 import numpy as np

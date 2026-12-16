@@ -9,7 +9,8 @@ extends Node3D
 ## looks at the front (the model faces +Z), 90 at its own left side (figure facing image left, as the concept's
 ## left.png), from --elev degrees above; --ortho=1 makes those shots orthographic.
 ## It also prints TRUTHCOVER: the smallest share of the model's pixels that carry a part id and a material id.
-## Needs a RenderingDevice (native GPU, or xvfb + lavapipe in WSL); exit 0 = ran, summary in <dir>/clips.json.
+## Needs a RenderingDevice (native GPU, or xvfb + lavapipe in WSL); exit 0 = ran, summary in <dir>/clips.json;
+## exit 1 = could not start (the reason is printed as TRUTH ERROR).
 
 var _cover := {"part": 1.0, "material": 1.0, "frames": 0, "part_at": "", "material_at": ""}
 
@@ -19,15 +20,20 @@ func _ready() -> void:
 	for s in OS.get_cmdline_user_args():
 		if s.begins_with("--") and s.contains("="):
 			a[s.get_slice("=", 0).trim_prefix("--")] = s.substr(s.find("=") + 1)
-	assert(a.has("glb") and Truth.active, "usage: -- --glb=<file> --parts=<parts.json> --truth=<dir>")
+	if not (a.has("glb") and Truth.active):
+		return _fail("usage: -- --glb=<file> --parts=<parts.json> --truth=<dir> (and Truth must be an autoload)")
 	var model: Node3D
 	if String(a["glb"]).begins_with("res://"):
-		model = (load(a["glb"]) as PackedScene).instantiate()
+		var scene := load(a["glb"]) as PackedScene
+		if scene == null:
+			return _fail("cannot load %s: a res:// model must be imported first (godot --headless --import), or pass the file's absolute path" % a["glb"])
+		model = scene.instantiate()
 	else:
 		var doc := GLTFDocument.new()
 		var st := GLTFState.new()
 		var err := doc.append_from_file(a["glb"], st)
-		assert(err == OK, "glb load error %d" % err)
+		if err != OK:
+			return _fail("cannot read %s (error %d)" % [a["glb"], err])
 		model = doc.generate_scene(st, 120.0)
 	add_child(model)
 	RenderingServer.set_default_clear_color(Color(1, 0, 1))   # a colour no character has: rgb vs id silhouettes can be compared
@@ -107,6 +113,12 @@ func _ready() -> void:
 				line += " %s %.2f@%.2f" % [k, summary[clip][k]["cm"], summary[clip][k]["t"]]
 		print(line)
 	get_tree().quit(0)
+
+
+## A run that cannot start says why and ends with exit code 1, so a script waiting on it never hangs.
+func _fail(why: String) -> void:
+	printerr("TRUTH ERROR clips: ", why)
+	get_tree().quit(1)
 
 
 func _pose(clip: String, t: float, summary: Dictionary) -> void:
